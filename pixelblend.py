@@ -10,6 +10,8 @@ bl_info = {
     "location": "Image Editor / 3D Viewport > Sidebar (N) > PixelBlend; 3D header > Pixel Paint",
     "description": "Pixel-art painting in the Image Editor and 3D viewport: pixel grid, layers with blend modes, "
                    "Paint.NET-style tools and nearest-neighbor export",
+    "doc_url": "https://github.com/FoulBrick/PixelBlend",
+    "tracker_url": "https://github.com/FoulBrick/PixelBlend/issues",
     "category": "Paint",
 }
 

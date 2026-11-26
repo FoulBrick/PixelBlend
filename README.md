@@ -44,7 +44,7 @@ Blender **4.2** or newer.
 
 ## Installation
 
-1. Download `pixelblend.py` (from the latest Release, or the green **Code** button → Download ZIP and take the file out).
+1. Download `pixelblend.py` from the [latest release](https://github.com/FoulBrick/PixelBlend/releases/latest) (or open `pixelblend.py` above and click the download button).
 2. In Blender: **Edit → Preferences → Add-ons**, then the dropdown (⌄) in the top right → **Install from Disk...**
 3. Pick `pixelblend.py` and enable **PixelBlend**.
 
@@ -94,4 +94,4 @@ Shift snaps lines to 45°, makes squares and circles, and locks the Move axis. S
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
 
-Made by Brick.
+Made by Brick. Found a bug? [Open an issue](https://github.com/FoulBrick/PixelBlend/issues).
