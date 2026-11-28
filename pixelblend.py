@@ -5,7 +5,7 @@
 bl_info = {
     "name": "PixelBlend",
     "author": "Brick",
-    "version": (1, 5, 0),
+    "version": (1, 4, 0),
     "blender": (4, 2, 0),
     "location": "Image Editor / 3D Viewport > Sidebar (N) > PixelBlend; 3D header > Pixel Paint",
     "description": "Pixel-art painting in the Image Editor and 3D viewport: pixel grid, layers with blend modes, "
