@@ -5,7 +5,7 @@
 bl_info = {
     "name": "PixelBlend",
     "author": "Brick",
-    "version": (1, 3, 0),
+    "version": (1, 5, 0),
     "blender": (4, 2, 0),
     "location": "Image Editor / 3D Viewport > Sidebar (N) > PixelBlend; 3D header > Pixel Paint",
     "description": "Pixel-art painting in the Image Editor and 3D viewport: pixel grid, layers with blend modes, "
@@ -17,6 +17,7 @@ bl_info = {
 
 import math
 import os
+import time
 import uuid
 
 import bpy
@@ -578,6 +579,67 @@ def sel_segments(doc):
     return seg
 
 
+# ---- mirror ----
+def mirror_center(doc):
+    """Mirror line positions in canvas pixels (multiples of 0.5)."""
+    cx = doc.mirror_cx if doc.mirror_cx >= 0 else doc.width / 2.0
+    cy = doc.mirror_cy if doc.mirror_cy >= 0 else doc.height / 2.0
+    return cx, cy
+
+
+def mirror_points_2d(doc, P, ys, xs, w, h):
+    """Original points plus their live-symmetry copies (layer pixel coords)."""
+    if not (P.mirror_x or P.mirror_y):
+        return ys, xs
+    cx, cy = mirror_center(doc)
+    cxl, cyl = cx * w / doc.width, cy * h / doc.height
+    mx = np.floor(2 * cxl - xs - 0.5).astype(np.int64)
+    my = np.floor(2 * cyl - ys - 0.5).astype(np.int64)
+    out_y, out_x = [ys], [xs]
+    if P.mirror_x:
+        out_y.append(ys)
+        out_x.append(mx)
+    if P.mirror_y:
+        out_y.append(my)
+        out_x.append(xs)
+    if P.mirror_x and P.mirror_y:
+        out_y.append(my)
+        out_x.append(mx)
+    return np.concatenate(out_y), np.concatenate(out_x)
+
+
+def mirror_uvs_3d(P, ob):
+    """[(uv, hint)] for each mirrored copy of the last 3D hit (None where it misses)."""
+    axes = [i for i, f in enumerate((P.mirror3d_x, P.mirror3d_y, P.mirror3d_z)) if f]
+    hit = _state.get("last_hit")
+    if not axes or hit is None or len(hit) < 3 or ob is None or hit[0] != ob.name:
+        return []
+    md = mesh_data(ob)
+    if md is None:
+        return []
+    loc = hit[2]
+    mw = ob.matrix_world
+    mi = mw.inverted_safe()
+    out = []
+    for mask in range(1, 1 << len(axes)):
+        flip = [axes[j] for j in range(len(axes)) if mask >> j & 1]
+        if P.mirror3d_space == "LOCAL":
+            q = loc.copy()
+            for a in flip:
+                q[a] = -q[a]
+        else:
+            wq = mw @ loc
+            for a in flip:
+                wq[a] = -wq[a]
+            q = mi @ wq
+        loc2, _n, idx2, dist = md.bvh.find_nearest(q)
+        if loc2 is None or dist > md.tol:
+            out.append((None, None))
+        else:
+            out.append((uv_from_hit(md, idx2, loc2), (ob.name, idx2)))
+    return out
+
+
 # ---- undo ----
 def push_undo(doc, name, before):
     st = _undo.setdefault(doc.uid, [])
@@ -679,6 +741,12 @@ class PXS_Doc(PropertyGroup):
     active_layer: IntProperty(default=0, update=_upd_redraw)
     composite: PointerProperty(type=bpy.types.Image)
     counter: IntProperty(default=0)
+    mirror_cx: FloatProperty(name="Mirror X Line", default=-1.0, min=-1.0,
+                             description="Canvas pixel position of the vertical mirror line (-1 = center)",
+                             update=_upd_redraw)
+    mirror_cy: FloatProperty(name="Mirror Y Line", default=-1.0, min=-1.0,
+                             description="Canvas pixel position of the horizontal mirror line (-1 = center)",
+                             update=_upd_redraw)
     max_preview: IntProperty(name="Max Preview Size", default=2048, min=64, max=8192,
                              description="Largest resolution the on-screen composite is built at",
                              update=_upd_doc)
@@ -694,7 +762,7 @@ TOOL_DEFS = [
     ("BRUSH", "Brush", "Hard brush with a size (B)", "BRUSH_DATA"),
     ("ERASER", "Eraser", "Erase to transparent (E)", "X"),
     ("FILL", "Paint Bucket", "Flood fill (F)", "SHADING_SOLID"),
-    ("PICKER", "Color Picker", "Pick a color; right-click sets secondary (K)", "EYEDROPPER"),
+    ("PICKER", "Color Picker", "Pick a color; right-click sets secondary. Tap K to switch, hold K to quick-pick and return", "EYEDROPPER"),
     ("LINE", "Line", "Line; hold Shift to snap to 45 degrees (L)", "IPO_LINEAR"),
     ("RECT", "Rectangle", "Rectangle; Shift = square (R)", "MESH_PLANE"),
     ("ELLIPSE", "Ellipse", "Ellipse; Shift = circle (O)", "MESH_CIRCLE"),
@@ -760,6 +828,21 @@ class PXS_Props(PropertyGroup):
                                  description="Opacity - Alpha of the secondary color (0-255)")
     palette: CollectionProperty(type=PXS_Swatch)
     paint3d: BoolProperty(name="Pixel Paint", default=False)
+    mirror_x: BoolProperty(name="Mirror X", default=False, update=_upd_redraw,
+                           description="Live symmetry: left and right halves mirror each other")
+    mirror_y: BoolProperty(name="Mirror Y", default=False, update=_upd_redraw,
+                           description="Live symmetry: top and bottom halves mirror each other")
+    mirror3d_x: BoolProperty(name="X", default=False, update=_upd_redraw,
+                             description="Mirror 3D painting across the X axis")
+    mirror3d_y: BoolProperty(name="Y", default=False, update=_upd_redraw,
+                             description="Mirror 3D painting across the Y axis")
+    mirror3d_z: BoolProperty(name="Z", default=False, update=_upd_redraw,
+                             description="Mirror 3D painting across the Z axis")
+    mirror3d_space: EnumProperty(name="Mirror Around", items=[
+        ("LOCAL", "Object Origin", "Mirror around the object's origin and local axes"),
+        ("WORLD", "World", "Mirror around the world origin and world axes")], default="LOCAL",
+        update=_upd_redraw)
+    show_mirror: BoolProperty(name="Show Mirror Plane", default=True, update=_upd_redraw)
     paint3d_object: PointerProperty(type=bpy.types.Object)
     show_alpha3d: BoolProperty(name="Show Transparency", default=False, update=_upd_redraw,
                                description="Checkerboard over transparent pixels on the model")
@@ -844,7 +927,9 @@ class _Stroke:
             out = blend_over(out, a, o, m)
         push_composite(self.doc, out)
 
-    def paint(self, ys, xs, color, erase=False):
+    def paint(self, ys, xs, color, erase=False, mirror=True):
+        if mirror and not self.is3d:
+            ys, xs = mirror_points_2d(self.doc, self.P, ys, xs, self.w, self.h)
         ys, xs = clip_pts(ys, xs, self.h, self.w, self.sel)
         if ys.size == 0:
             return
@@ -867,6 +952,15 @@ class _Stroke:
     def move(self, uv, event):
         pass
 
+    # multi-channel API: channel 0 is the real cursor, the rest are 3D mirror copies
+    def begin_multi(self, uvs, hints, event):
+        if uvs and uvs[0] is not None:
+            self.begin(uvs[0], event)
+
+    def move_multi(self, uvs, hints, event):
+        if uvs and uvs[0] is not None:
+            self.move(uvs[0], event)
+
     def finish(self):
         if self.needs_layer and self.changed:
             push_undo(self.doc, self.layer.image.name, self.before)
@@ -879,56 +973,89 @@ class _Stroke:
 
 
 class _BrushStroke(_Stroke):
-    def begin(self, uv, event):
+    def _setup(self):
         t = self.P.tool
         self.erase = t == "ERASER"
         size = 1 if t == "PENCIL" else self.P.brush_size
         self.oy, self.ox = brush_offsets(size, "SQUARE" if t == "PENCIL" else self.P.brush_shape)
-        self.lastp = self.px(uv)
-        self.stamp(np.array([self.lastp[1]]), np.array([self.lastp[0]]))
+        self.lasts = {}
+
+    def begin(self, uv, event):
+        self.begin_multi([uv], [None], event)
+
+    def move(self, uv, event):
+        self.move_multi([uv], [None], event)
+
+    def begin_multi(self, uvs, hints, event):
+        self._setup()
+        for i, uv in enumerate(uvs):
+            if uv is None:
+                continue
+            p = self.px(uv)
+            self.stamp(np.array([p[1]]), np.array([p[0]]))
+            self.lasts[i] = p
         self.show()
+
+    def move_multi(self, uvs, hints, event):
+        changed = False
+        for i, uv in enumerate(uvs):
+            if uv is None:
+                self.lasts.pop(i, None)
+                continue
+            p = self.px(uv)
+            last = self.lasts.get(i)
+            if last == p:
+                continue
+            if last is None or max(abs(p[0] - last[0]), abs(p[1] - last[1])) > self.max_bridge:
+                # new segment, or jumped across a UV seam: don't draw through the gap
+                self.stamp(np.array([p[1]]), np.array([p[0]]))
+            else:
+                ly, lx = line_pts(last[0], last[1], p[0], p[1])
+                self.stamp(ly[1:], lx[1:])
+            self.lasts[i] = p
+            changed = True
+        if changed:
+            self.show()
 
     def stamp(self, ly, lx):
         ys = (ly[:, None] + self.oy[None, :]).ravel()
         xs = (lx[:, None] + self.ox[None, :]).ravel()
         self.paint(ys, xs, self.c1, self.erase)
 
-    def move(self, uv, event):
-        p = self.px(uv)
-        if p == self.lastp:
-            return
-        if max(abs(p[0] - self.lastp[0]), abs(p[1] - self.lastp[1])) > self.max_bridge:
-            # jumped across a UV seam: don't draw a line through the gap
-            self.stamp(np.array([p[1]]), np.array([p[0]]))
-        else:
-            ly, lx = line_pts(self.lastp[0], self.lastp[1], p[0], p[1])
-            self.stamp(ly[1:], lx[1:])
-        self.lastp = p
-        self.show()
-
 
 class _ShapeStroke(_Stroke):
     def begin(self, uv, event):
-        self.p0 = self.px(uv)
-        self.lastp = None
-        self.move(uv, event)
+        self.begin_multi([uv], [None], event)
 
     def move(self, uv, event):
-        p = self.px(uv)
-        key = (p, event.shift)
-        if key == self.lastp:
+        self.move_multi([uv], [None], event)
+
+    def begin_multi(self, uvs, hints, event):
+        self.p0s = {i: self.px(uv) for i, uv in enumerate(uvs) if uv is not None}
+        self.lastkey = None
+        self.move_multi(uvs, hints, event)
+
+    def move_multi(self, uvs, hints, event):
+        pts = {i: self.px(uv) for i, uv in enumerate(uvs) if uv is not None and i in self.p0s}
+        if 0 not in pts:
             return
-        self.lastp = key
+        key = (tuple(sorted(pts.items())), event.shift)
+        if key == self.lastkey:
+            return
+        self.lastkey = key
         self.arr[...] = self.before
         self.changed = False
-        self.render(p, event.shift)
+        for i, p in pts.items():
+            if self.P.tool == "GRADIENT" and i != 0:
+                continue
+            self.render(self.p0s[i], p, event.shift)
         self.changed = True
         self.show()
 
-    def render(self, p1, shift):
+    def render(self, p0, p1, shift):
         P = self.P
         tool = P.tool
-        x0, y0 = self.p0
+        x0, y0 = p0
         x1, y1 = p1
         if tool == "LINE":
             if shift:
@@ -973,13 +1100,14 @@ class _ShapeStroke(_Stroke):
             self.arr[m] = col[m]
 
 
-def region_mask(stroke, src, x, y):
+def region_mask(stroke, src, x, y, hint=None):
     """Mask for bucket / wand according to the flood mode."""
     P = stroke.P
     mode = P.fill_mode
     w, h = src.shape[1], src.shape[0]
     if mode in ("ISLAND", "OBJECT"):
-        hint = _state.get("last_hit") if stroke.is3d else None
+        if hint is None and stroke.is3d:
+            hint = _state.get("last_hit")
         cov = uv_coverage(bpy.context.scene, stroke.doc, w, h, mode, x, y, hint)
         if cov is None:
             mode = "CONTIGUOUS"  # canvas isn't on an object (or click missed the UVs)
@@ -995,23 +1123,45 @@ def region_mask(stroke, src, x, y):
 
 class _FillStroke(_Stroke):
     def begin(self, uv, event):
-        x, y = self.px(uv)
-        if not (0 <= x < self.w and 0 <= y < self.h):
+        self.begin_multi([uv], [None], event)
+
+    def begin_multi(self, uvs, hints, event):
+        seeds = []
+        for i, uv in enumerate(uvs):
+            if uv is not None:
+                seeds.append((self.px(uv), hints[i] if i < len(hints) else None))
+        if not seeds:
             return
+        if not self.is3d and (self.P.mirror_x or self.P.mirror_y):
+            (x, y), _h = seeds[0]
+            my, mx = mirror_points_2d(self.doc, self.P, np.array([y]), np.array([x]), self.w, self.h)
+            seeds = [((int(a), int(b)), None) for b, a in zip(my, mx)]
         if self.P.sample_mode == "IMAGE":
             src = composite_layers(visible_bottom_up(self.doc), self.w, self.h)
         else:
             src = self.arr
-        mask = region_mask(self, src, x, y)
+        mask = np.zeros((self.h, self.w), bool)
+        for (x, y), hint in seeds:
+            if 0 <= x < self.w and 0 <= y < self.h:
+                mask |= region_mask(self, src, x, y, hint)
         if self.sel is not None:
             mask &= self.sel
         ys, xs = np.nonzero(mask)
-        self.paint(ys, xs, self.c1)
+        self.paint(ys, xs, self.c1, mirror=False)
         self.show()
 
 
 class _PickerStroke(_Stroke):
     needs_layer = False
+
+    def finish(self):
+        hold = _state.get("pick_hold")
+        if hold is not None:
+            hold["picked"] = True
+        prev = _state.pop("pick_restore", None)
+        if prev is not None and self.P.tool == "PICKER":
+            self.P.tool = prev  # K was released mid-pick: go back now
+            tag_redraw()
 
     def begin(self, uv, event):
         self.pick(uv)
@@ -1134,6 +1284,44 @@ class _MoveStroke(_Stroke):
     def cancel(self):
         super().cancel()
         set_sel(self.doc, self.sel0)
+
+
+class _MirrorDragStroke(_Stroke):
+    needs_layer = False
+    axis = "X"
+
+    def begin(self, uv, event):
+        self.move(uv, event)
+
+    def move(self, uv, event):
+        d = self.doc
+        if self.axis == "X":
+            d.mirror_cx = min(max(round(uv[0] * d.width * 2) / 2.0, 0.0), float(d.width))
+        else:
+            d.mirror_cy = min(max(round(uv[1] * d.height * 2) / 2.0, 0.0), float(d.height))
+        tag_redraw()
+
+    def cancel(self):
+        pass
+
+
+def near_mirror_line(doc, P, region, mx, my, tol=7):
+    """'X' / 'Y' when the mouse is within tol screen pixels of a 2D mirror line."""
+    if not (P.mirror_x or P.mirror_y) or not P.show_mirror:
+        return None
+    v2d = region.view2d
+    u, v = v2d.region_to_view(mx - region.x, my - region.y)
+    u0, v0 = v2d.region_to_view(0, 0)
+    u1, v1 = v2d.region_to_view(1000, 1000)
+    if u1 == u0 or v1 == v0:
+        return None
+    su, sv = 1000.0 / (u1 - u0), 1000.0 / (v1 - v0)
+    cx, cy = mirror_center(doc)
+    if P.mirror_x and -0.02 <= v <= 1.02 and abs(u - cx / doc.width) * su <= tol:
+        return "X"
+    if P.mirror_y and -0.02 <= u <= 1.02 and abs(v - cy / doc.height) * sv <= tol:
+        return "Y"
+    return None
 
 
 STROKES = {
@@ -1360,6 +1548,9 @@ def build_mesh_data(ob):
     md.uv = np.ascontiguousarray(uvs.reshape(-1, 2)[loops], np.float32)
     md.bvh = BVHTree.FromPolygons(md.pos.tolist(), np.arange(n * 3).reshape(-1, 3).tolist())
     md.batch = None
+    ext = md.pos.max(0) - md.pos.min(0) if len(md.pos) else np.ones(3)
+    md.tol = max(float(np.linalg.norm(ext)) * 0.03, 1e-4)  # how far a mirrored hit may miss the surface
+    md.bbox = (md.pos.min(0), md.pos.max(0)) if len(md.pos) else (np.zeros(3), np.ones(3))
     md.vidx = verts
     md.rasters = {}
     md.islands = None
@@ -1503,7 +1694,7 @@ def ray_uv(region, rv3d, ob, mx, my):
     loc, _nor, idx, _dist = md.bvh.ray_cast(o2, d2)
     if loc is None:
         return None
-    _state["last_hit"] = (ob.name, idx)
+    _state["last_hit"] = (ob.name, idx, loc.copy())
     return uv_from_hit(md, idx, loc)
 
 
@@ -1558,10 +1749,28 @@ class PXS_OT_session(Operator):
         tag_redraw()
         return {"FINISHED"}
 
+    def _end_pick_hold(self, context):
+        """K released: return to the previous tool if K was held or a color was picked."""
+        hold = _state.pop("pick_hold", None)
+        if hold is None:
+            return
+        P = context.scene.pxs
+        if self.stroke is not None and isinstance(self.stroke, _PickerStroke):
+            _state["pick_restore"] = hold["prev"]  # finish the pick first
+            return
+        if (hold["picked"] or time.time() - hold["t"] > 0.35) and P.tool == "PICKER":
+            P.tool = hold["prev"]
+        tag_redraw()
+
     def modal(self, context, event):
         if _state["stop"] or not _state["running"]:
             return self._end()
         try:
+            if event.type == "K" and event.value == "RELEASE" and _state.get("pick_hold") is not None:
+                self._end_pick_hold(context)
+                if self.stroke is None and hit_test(context, event) is None:
+                    return {"PASS_THROUGH"}
+                return {"RUNNING_MODAL"}
             if self.stroke is not None:
                 return self._stroke_event(context, event)
             hit = hit_test(context, event)
@@ -1579,7 +1788,17 @@ class PXS_OT_session(Operator):
             if event.type in {"LEFTMOUSE", "RIGHTMOUSE"} and event.value == "PRESS":
                 if not doc.layers:
                     return {"RUNNING_MODAL"}
-                cls = STROKES.get(context.scene.pxs.tool)
+                P = context.scene.pxs
+                axis = None if is3d else near_mirror_line(doc, P, region, event.mouse_x, event.mouse_y)
+                if axis is not None and event.type == "LEFTMOUSE":
+                    st = _MirrorDragStroke(context, doc, area, region, event)
+                    st.axis, st.mapper, st.is3d = axis, mapper, False
+                    st.last_mouse = (event.mouse_x, event.mouse_y)
+                    st.begin(mapper(event.mouse_x, event.mouse_y), event)
+                    st.begun = True
+                    self.stroke = st
+                    return {"RUNNING_MODAL"}
+                cls = STROKES.get(P.tool)
                 st = cls(context, doc, area, region, event)
                 if not st.ok:
                     self.report({"WARNING"}, "No active layer to paint on")
@@ -1588,11 +1807,22 @@ class PXS_OT_session(Operator):
                 if is3d:
                     st.max_bridge = 6
                 st.last_mouse = (event.mouse_x, event.mouse_y)
-                uv = mapper(event.mouse_x, event.mouse_y)
-                if uv is not None:
-                    st.begin(uv, event)
+                st.ob = P.paint3d_object if is3d else None
+                uvs, hints = self._channels(st, event.mouse_x, event.mouse_y)
+                if uvs[0] is not None:
+                    st.begin_multi(uvs, hints, event)
                     st.begun = True
                 self.stroke = st
+                return {"RUNNING_MODAL"}
+            if event.type == "K" and event.value == "PRESS" and not (
+                    event.ctrl or event.alt or event.shift or event.oskey):
+                P = context.scene.pxs
+                if getattr(event, "is_repeat", False) or _state.get("pick_hold") is not None:
+                    return {"RUNNING_MODAL"}  # key auto-repeat while held
+                if P.tool != "PICKER":
+                    _state["pick_hold"] = {"prev": P.tool, "t": time.time(), "picked": False}
+                    P.tool = "PICKER"
+                    tag_redraw()
                 return {"RUNNING_MODAL"}
             if event.value == "PRESS":
                 if is3d and event.type == "TAB" and not (event.ctrl or event.shift or event.alt):
@@ -1611,6 +1841,18 @@ class PXS_OT_session(Operator):
             self.stroke = None
         return {"PASS_THROUGH"}
 
+    def _channels(self, st, x, y):
+        """Cursor UV plus 3D mirror copies: ([uv, ...], [hint, ...])."""
+        uv = st.mapper(x, y)
+        if uv is None or not st.is3d or isinstance(st, _MirrorDragStroke):
+            return [uv], [None]
+        hit = _state.get("last_hit")
+        uvs, hints = [uv], [hit[:2] if hit else None]
+        for muv, mh in mirror_uvs_3d(st.P, getattr(st, "ob", None)):
+            uvs.append(muv)
+            hints.append(mh)
+        return uvs, hints
+
     def _stroke_event(self, context, event):
         st = self.stroke
         if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE", "LEFT_SHIFT", "RIGHT_SHIFT"}:
@@ -1623,15 +1865,16 @@ class PXS_OT_session(Operator):
                     pts = [(lx + (mx - lx) * i / n, ly + (my - ly) * i / n) for i in range(1, n + 1)]
             st.last_mouse = (mx, my)
             for x, y in pts:
-                uv = st.mapper(x, y)
+                uvs, hints = self._channels(st, x, y)
+                uv = uvs[0]
                 if uv is None:
                     continue
                 _state["hover"] = (st.area.as_pointer(), uv[0], uv[1], st.doc.uid)
                 if not st.begun:
-                    st.begin(uv, event)
+                    st.begin_multi(uvs, hints, event)
                     st.begun = True
                 else:
-                    st.move(uv, event)
+                    st.move_multi(uvs, hints, event)
             if st.is3d:
                 st.area.tag_redraw()
         elif event.type == st.button and event.value == "RELEASE":
@@ -1728,6 +1971,21 @@ def draw_overlay():
                 pts[:, 0] = ox + e[:, 0] * sx
                 pts[:, 1] = oy + e[:, 1] * sy
                 _draw_lines(pts, tuple(P.uv_color) + (P.uv_opacity,))
+
+        if P.show_mirror and (P.mirror_x or P.mirror_y):
+            cx, cy = mirror_center(doc)
+            if P.mirror_x:
+                x = ox + cx / W * sx
+                _draw_lines([(x - 1, by0), (x - 1, by1), (x + 1, by0), (x + 1, by1)], (0, 0, 0, 0.6))
+                _draw_lines([(x, by0 - 12), (x, by1 + 12)], (1.0, 0.3, 0.3, 1.0))
+                ym = (by0 + by1) / 2
+                _draw_lines(_rect_lines(x - 5, ym - 5, x + 5, ym + 5), (1.0, 0.3, 0.3, 1.0))
+            if P.mirror_y:
+                y = oy + cy / H * sy
+                _draw_lines([(bx0, y - 1), (bx1, y - 1), (bx0, y + 1), (bx1, y + 1)], (0, 0, 0, 0.6))
+                _draw_lines([(bx0 - 12, y), (bx1 + 12, y)], (0.35, 1.0, 0.35, 1.0))
+                xm = (bx0 + bx1) / 2
+                _draw_lines(_rect_lines(xm - 5, y - 5, xm + 5, y + 5), (0.35, 1.0, 0.35, 1.0))
 
         seg = sel_segments(doc)
         if seg is not None and len(seg):
@@ -1888,6 +2146,8 @@ def draw_overlay3d():
         sh.uniform_float("hoverRect", hover)
         sh.uniform_sampler("image", tex)
         md.batch.draw(sh)
+        if P.show_mirror and (P.mirror3d_x or P.mirror3d_y or P.mirror3d_z):
+            draw_mirror_planes(P, ob, md)
         gpu.state.blend_set("NONE")
         gpu.state.depth_mask_set(True)
         gpu.state.depth_test_set("NONE")
@@ -1897,6 +2157,45 @@ def draw_overlay3d():
             import traceback
             traceback.print_exc()
             print("PixelBlend 3D overlay error:", e)
+
+
+_PLANE_COLORS = ((1.0, 0.25, 0.25), (0.35, 1.0, 0.35), (0.3, 0.55, 1.0))
+
+
+def draw_mirror_planes(P, ob, md):
+    """Translucent mirror planes (X red, Y green, Z blue) in the 3D viewport."""
+    sh = _get_shader()
+    if sh is None:
+        return
+    mw = ob.matrix_world
+    lo, hi = md.bbox
+    if P.mirror3d_space == "WORLD":
+        corners = [mw @ Vector((x, y, z)) for x in (lo[0], hi[0]) for y in (lo[1], hi[1])
+                   for z in (lo[2], hi[2])]
+        lo = np.array([min(c[i] for c in corners) for i in range(3)])
+        hi = np.array([max(c[i] for c in corners) for i in range(3)])
+    pad = (hi - lo) * 0.15 + 1e-3
+    lo, hi = lo - pad, hi + pad
+    for a, on in enumerate((P.mirror3d_x, P.mirror3d_y, P.mirror3d_z)):
+        if not on:
+            continue
+        b, c = [i for i in range(3) if i != a]
+        quad = []
+        for vb, vc in ((lo[b], lo[c]), (hi[b], lo[c]), (hi[b], hi[c]), (lo[b], hi[c])):
+            q = [0.0, 0.0, 0.0]
+            q[b], q[c] = float(vb), float(vc)
+            q = Vector(q)
+            quad.append(tuple(mw @ q) if P.mirror3d_space == "LOCAL" else tuple(q))
+        col = _PLANE_COLORS[a]
+        tris = [quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]]
+        b1 = batch_for_shader(sh, "TRIS", {"pos": tris})
+        sh.bind()
+        sh.uniform_float("color", col + (0.12,))
+        b1.draw(sh)
+        edges = [quad[0], quad[1], quad[1], quad[2], quad[2], quad[3], quad[3], quad[0]]
+        b2 = batch_for_shader(sh, "LINES", {"pos": edges})
+        sh.uniform_float("color", col + (0.7,))
+        b2.draw(sh)
 
 
 # ---- entering / leaving 3D Pixel Paint ----
@@ -2463,6 +2762,61 @@ class PXS_OT_layer_transform(_DocOp, Operator):
         return {"FINISHED"}
 
 
+class PXS_OT_mirror_over(_DocOp, Operator):
+    bl_idname = "pxs.mirror_over"
+    bl_label = "Mirror Over"
+    direction: EnumProperty(items=[("L2R", "Left to Right", ""), ("R2L", "Right to Left", ""),
+                                   ("T2B", "Top to Bottom", ""), ("B2T", "Bottom to Top", "")])
+
+    @classmethod
+    def description(cls, context, props):
+        return {"L2R": "Copy the left side over the right side (around the mirror line)",
+                "R2L": "Copy the right side over the left side (around the mirror line)",
+                "T2B": "Copy the top half over the bottom half (around the mirror line)",
+                "B2T": "Copy the bottom half over the top half (around the mirror line)"}[props.direction]
+
+    def execute(self, context):
+        doc = context_doc(context)
+        d = self.direction
+        cx, cy = mirror_center(doc)
+
+        def fn(a, sel):
+            h, w = a.shape[:2]
+            out = a.copy()
+            if d in ("L2R", "R2L"):
+                c = cx * w / doc.width
+                idx = np.arange(w)
+                src = np.floor(2 * c - idx - 0.5).astype(np.int64)
+                tgt = (idx + 0.5 > c) if d == "L2R" else (idx + 0.5 < c)
+                ok = tgt & (src >= 0) & (src < w)
+                out[:, idx[ok]] = a[:, src[ok]]
+            else:
+                c = cy * h / doc.height
+                idx = np.arange(h)
+                src = np.floor(2 * c - idx - 0.5).astype(np.int64)
+                # row 0 is the bottom of the image
+                tgt = (idx + 0.5 < c) if d == "T2B" else (idx + 0.5 > c)
+                ok = tgt & (src >= 0) & (src < h)
+                out[idx[ok]] = a[src[ok]]
+            if sel is not None:
+                out = np.where(sel[..., None], out, a)
+            return out
+        layer_edit(doc, fn)
+        return {"FINISHED"}
+
+
+class PXS_OT_mirror_reset(_DocOp, Operator):
+    bl_idname = "pxs.mirror_reset"
+    bl_label = "Center Mirror Lines"
+    bl_description = "Put the mirror lines back in the middle of the canvas"
+
+    def execute(self, context):
+        doc = context_doc(context)
+        doc.mirror_cx = -1.0
+        doc.mirror_cy = -1.0
+        return {"FINISHED"}
+
+
 POS_ITEMS = [("BOTTOM", "Bottom", "Below every layer"), ("BELOW", "Below Active", ""),
              ("ABOVE", "Above Active", "")]
 FIT_ITEMS = [("FIT", "Fit (letterbox)", "Keep the whole image, pad with transparency"),
@@ -2900,10 +3254,57 @@ class _ToolsUI:
             "SELECT_RECT": "Shift/Ctrl add, Alt subtract",
             "WAND": "Shift/Ctrl add, Alt subtract",
             "MOVE": "No selection = whole layer. Shift locks axis",
-            "PICKER": "LMB primary, RMB secondary",
+            "PICKER": "Hold K anywhere to quick-pick, release to go back",
         }
         if t in hints:
             col.label(text=hints[t], icon="INFO")
+
+
+class _MirrorUI:
+    bl_label = "Mirror"
+
+    @classmethod
+    def poll(cls, context):
+        return context_doc(context) is not None or context.space_data.type == "VIEW_3D"
+
+    def draw(self, context):
+        layout = self.layout
+        P = context.scene.pxs
+        if context.space_data.type == "VIEW_3D":
+            col = layout.column()
+            col.label(text="3D Symmetry (Pixel Paint)")
+            r = col.row(align=True)
+            r.scale_y = 1.3
+            r.prop(P, "mirror3d_x", toggle=True)
+            r.prop(P, "mirror3d_y", toggle=True)
+            r.prop(P, "mirror3d_z", toggle=True)
+            col.label(text="Mirror around:")
+            col.row().prop(P, "mirror3d_space", expand=True)
+            col.prop(P, "show_mirror")
+            if P.mirror3d_x or P.mirror3d_y or P.mirror3d_z:
+                col.label(text="Mesh must be symmetrical", icon="INFO")
+            return
+        doc = context_doc(context)
+        col = layout.column()
+        col.label(text="Live Symmetry")
+        r = col.row(align=True)
+        r.scale_y = 1.3
+        r.prop(P, "mirror_x", text="Mirror X  (left | right)", toggle=True)
+        r.prop(P, "mirror_y", text="Mirror Y  (top | bottom)", toggle=True)
+        cx, cy = mirror_center(doc)
+        r = col.row(align=True)
+        r.label(text=f"Lines at  x {cx:g}   y {cy:g}")
+        r.operator("pxs.mirror_reset", text="Center", icon="PIVOT_MEDIAN")
+        if P.mirror_x or P.mirror_y:
+            col.label(text="Drag a mirror line on the canvas to move it", icon="INFO")
+        col.prop(P, "show_mirror", text="Show Mirror Lines")
+        col.separator()
+        col.label(text="Mirror Over (active layer)")
+        g = col.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        g.operator("pxs.mirror_over", text="Left \u2192 Right").direction = "L2R"
+        g.operator("pxs.mirror_over", text="Right \u2192 Left").direction = "R2L"
+        g.operator("pxs.mirror_over", text="Top \u2192 Bottom").direction = "T2B"
+        g.operator("pxs.mirror_over", text="Bottom \u2192 Top").direction = "B2T"
 
 
 class _ColorsUI:
@@ -3017,24 +3418,50 @@ class _EditUI:
             grid.operator("pxs.edit", text=label).action = a
 
 
+SHORTCUT_SECTIONS = (
+    ("Tools", "TOOL_SETTINGS", (
+        ("P", "Pencil"), ("B", "Brush"), ("E", "Eraser"), ("F", "Paint Bucket"),
+        ("K (tap)", "Color Picker"), ("K (hold)", "Quick pick, then back"),
+        ("L", "Line"), ("R", "Rectangle"), ("O", "Ellipse"), ("G", "Gradient"),
+        ("S", "Rect Select"), ("W", "Magic Wand"), ("M", "Move Pixels"))),
+    ("Colors & Brush", "COLOR", (
+        ("LMB", "Paint primary"), ("RMB", "Paint secondary"),
+        ("X", "Swap colors"), ("[  /  ]", "Brush size down / up"))),
+    ("Edit", "EDITMODE_HLT", (
+        ("Ctrl+Z", "Undo"), ("Ctrl+Shift+Z", "Redo"),
+        ("Ctrl+C", "Copy"), ("Ctrl+V", "Paste to new layer"),
+        ("Delete", "Erase selection"), ("Backspace", "Fill selection"),
+        ("Esc", "Cancel stroke"))),
+    ("Selection", "SELECT_SET", (
+        ("Ctrl+A", "Select all"), ("Ctrl+D", "Deselect"), ("Ctrl+I", "Invert selection"),
+        ("Shift / Ctrl", "Add to selection"), ("Alt", "Subtract from selection"))),
+    ("Modifiers", "EVENT_SHIFT", (
+        ("Shift + Line", "Snap to 45\u00b0"), ("Shift + Rect", "Square"),
+        ("Shift + Ellipse", "Circle"), ("Shift + Move", "Lock axis"))),
+    ("View", "VIEW_PAN", (
+        ("H", "Toggle grid"), ("Middle drag", "Pan"), ("Wheel", "Zoom"),
+        ("Drag red/green line", "Move mirror axis"),
+        ("Ctrl+Shift+Tab", "Enter Pixel Paint (3D)"), ("Tab", "Exit Pixel Paint"))),
+)
+
+
 class _HelpUI:
     bl_label = "Shortcuts"
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context):
-        col = self.layout.column(align=True)
-        for line in ("Mouse over canvas while painting is ON:",
-                     "P Pencil  B Brush  E Eraser  F Fill",
-                     "K Picker  L Line  R Rect  O Ellipse",
-                     "G Gradient  S Select  W Wand  M Move",
-                     "X swap colors   [ ] brush size   H grid",
-                     "Ctrl+Z / Ctrl+Shift+Z undo / redo",
-                     "Ctrl+A / D / I select all / none / invert",
-                     "Ctrl+C copy, Ctrl+V paste to new layer",
-                     "Delete erase sel., Backspace fill sel.",
-                     "Esc cancels the current stroke",
-                     "Middle mouse pans, wheel zooms"):
-            col.label(text=line)
+        layout = self.layout
+        layout.label(text="Hover the canvas while painting is ON", icon="INFO")
+        for title, icon, rows in SHORTCUT_SECTIONS:
+            box = layout.box()
+            box.label(text=title, icon=ic(icon, "DOT"))
+            col = box.column(align=True)
+            for key, action in rows:
+                row = col.split(factor=0.42, align=True)
+                k = row.row()
+                k.alignment = "LEFT"
+                k.label(text=key)
+                row.label(text=action)
 
 
 class PXS_PT_v3d_paint(Panel):
@@ -3097,9 +3524,9 @@ def _make_panel(mixin, name, space, order=None):
     return type(name, (mixin, Panel), attrs)
 
 
-_UI_MIXINS = (("tools", _ToolsUI), ("colors", _ColorsUI), ("layers", _LayersUI),
+_UI_MIXINS = (("tools", _ToolsUI), ("mirror", _MirrorUI), ("colors", _ColorsUI), ("layers", _LayersUI),
               ("edit", _EditUI), ("help", _HelpUI))
-PXS_PT_tools, PXS_PT_colors, PXS_PT_layers, PXS_PT_edit, PXS_PT_help = (
+PXS_PT_tools, PXS_PT_mirror, PXS_PT_colors, PXS_PT_layers, PXS_PT_edit, PXS_PT_help = (
     _make_panel(m, f"PXS_PT_{k}", "IMAGE_EDITOR") for k, m in _UI_MIXINS)
 V3D_PANELS = tuple(_make_panel(m, f"PXS_PT_v3d_{k}", "VIEW_3D", i + 1)
                    for i, (k, m) in enumerate(_UI_MIXINS))
@@ -3129,6 +3556,8 @@ def _on_load(_dummy=None):
     _mesh_cache.clear()
     _shading_backup.clear()
     _state.pop("pending", None)
+    _state.pop("pick_hold", None)
+    _state.pop("pick_restore", None)
     for sc in bpy.data.scenes:
         if hasattr(sc, "pxs"):
             sc.pxs.paint3d = False
@@ -3139,13 +3568,21 @@ def _on_depsgraph(scene, depsgraph=None):
     try:
         if depsgraph is None or not _mesh_cache:
             return
+        # Refreshing a canvas texture makes Blender report the objects that use it as
+        # "geometry updated". Dropping the mesh cache on those made the grid blink while
+        # painting, so ignore updates that come from our own texture refreshes.
+        ours = {d.composite.name for d in scene.pxs.docs if d.composite is not None}
+        if any(isinstance(u.id, bpy.types.Image) and u.id.name in ours for u in depsgraph.updates):
+            return
+        pending = _state.setdefault("pending", set())
         for u in depsgraph.updates:
             if not u.is_updated_geometry:
                 continue
             orig = getattr(u.id, "original", u.id)
             name = getattr(orig, "name", None)
-            if isinstance(orig, bpy.types.Object) and name in _mesh_cache:
-                _mesh_cache.pop(name, None)
+            if isinstance(orig, bpy.types.Object) and name in _mesh_cache and name not in pending:
+                # keep drawing the old data until the rebuild is ready (no blank frames)
+                pending.add(name)
                 _rebuild_later(name)
     except Exception:
         pass
@@ -3179,8 +3616,9 @@ classes = (
     PXS_OT_undo, PXS_OT_edit, PXS_OT_swap_colors, PXS_OT_reset_colors, PXS_OT_palette,
     PXS_OT_layer_add, PXS_OT_layer_delete, PXS_OT_layer_duplicate, PXS_OT_layer_merge_down,
     PXS_OT_layer_move, PXS_OT_layer_transform, PXS_OT_layer_import, PXS_OT_layer_paste,
-    PXS_OT_export, PXS_OT_reexport, PXS_OT_paint3d, PXS_OT_assign_canvas,
-    PXS_PT_canvas, PXS_PT_grid, PXS_PT_tools, PXS_PT_colors, PXS_PT_layers, PXS_PT_edit, PXS_PT_help,
+    PXS_OT_export, PXS_OT_reexport, PXS_OT_paint3d, PXS_OT_mirror_over, PXS_OT_mirror_reset, PXS_OT_assign_canvas,
+    PXS_PT_canvas, PXS_PT_grid, PXS_PT_tools, PXS_PT_mirror, PXS_PT_colors, PXS_PT_layers, PXS_PT_edit,
+    PXS_PT_help,
     PXS_PT_v3d_paint,
 ) + V3D_PANELS
 

@@ -20,6 +20,12 @@ Made for low-res texturing: Minecraft-style textures, retro game assets, stylize
 - Primary and secondary colors with 0-255 opacity sliders, plus an editable palette (PICO-8 by default)
 - Pixel undo / redo
 
+**Mirror / symmetry**
+- Live symmetry in the Image Editor: Mirror X (left | right), Mirror Y (top | bottom), or both for 4-way
+- Drag the mirror lines on the canvas to move them (snaps to pixel edges and centers)
+- One-shot Mirror Over: Left → Right, Right → Left, Top → Bottom, Bottom → Top
+- 3D symmetry in Pixel Paint across X / Y / Z, around the object's origin or the world origin, with visible mirror planes
+
 **Layers**
 - Add, delete, duplicate, merge down, reorder
 - Opacity and 12 blend modes (Normal, Multiply, Additive, Subtract, Screen, Overlay, Darken, Lighten, Difference, Color Dodge, Color Burn, Hard Light)
@@ -32,6 +38,7 @@ Made for low-res texturing: Minecraft-style textures, retro game assets, stylize
 - Pixel grid drawn over the model's UVs
 - "Show Transparency" checkerboard highlights transparent pixels
 - Strokes don't bleed across UV seams
+- X / Y / Z mirror painting (needs a symmetrical mesh; UVs can be anything)
 
 **Export**
 - PNG, JPEG, TGA, BMP, TIFF, WebP
@@ -69,7 +76,9 @@ Hover over the canvas (or the model in Pixel Paint):
 | Key | Action |
 | --- | --- |
 | P / B / E | Pencil / Brush / Eraser |
-| F / K | Paint Bucket / Color Picker |
+| F | Paint Bucket |
+| K (tap) | Color Picker |
+| K (hold) | Quick-pick a color, release to go back to your tool |
 | L / R / O / G | Line / Rectangle / Ellipse / Gradient |
 | S / W / M | Rectangle Select / Magic Wand / Move Pixels |
 | X | Swap primary and secondary colors |
